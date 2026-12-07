@@ -10,7 +10,7 @@
   font-weight: 600;
   margin-bottom: .35rem;
 }
-#contact-form input,
+#contact-form input:not([hidden]),
 #contact-form textarea {
   display: block;
   width: 100%;
