@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="General Crumley — professional portfolio in technology, digital design and fabrication."><meta name="theme-color" content="#092746"><title>General Crumley | Professional Portfolio</title><link rel="stylesheet" href="style.css?v=5"><script src="contact.js" defer></script></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="General Crumley — professional portfolio in technology, digital design and fabrication."><meta name="theme-color" content="#092746"><title>General Crumley | Professional Portfolio</title><link rel="stylesheet" href="style.css?v=5"><script src="contact.js?v=2" defer></script></head>
 <body><a class="skip" href="#main">Skip to content</a>
 <header class="site-header"><div class="shell header"><a class="wordmark" href="#main"><span class="monogram" aria-hidden="true">GC</span>General Crumley</a><nav aria-label="Main navigation"><a href="#about">About</a><a href="#work">Projects</a><a href="#skills">Expertise</a><a href="#resume">Résumé</a><a href="#contact">Contact</a></nav><a class="profile" href="https://github.com/generalcrumley-dot">GitHub ↗</a></div></header>
 <main id="main">
@@ -46,12 +46,14 @@
   <section class="shell section" id="contact" aria-labelledby="contact-title">
     <h2 id="contact-title">Contact me</h2>
     <p class="section-intro">Have a question about my work or want to discuss an opportunity?</p>
-    <form id="contact-form" aria-describedby="contact-help" hidden>
+    <form id="contact-form" action="https://api.web3forms.com/submit" method="post" aria-describedby="contact-help" hidden>
+      <input type="hidden" name="access_key" value="">
+      <input type="checkbox" name="botcheck" hidden>
       <p id="contact-help">Open a draft in your email app, then send it from there.</p>
       <label for="contact-subject">Subject</label>
       <input id="contact-subject" name="subject" type="text" required>
       <label for="contact-body">Message</label>
-      <textarea id="contact-body" name="body" rows="6" required></textarea>
+      <textarea id="contact-body" name="message" rows="6" required></textarea>
       <button class="button" type="submit">Open email draft</button>
     </form>
     <p>Email me directly at <a id="contact-email" class="text-link" href="mailto:generalcrumley@gmail.com">generalcrumley@gmail.com</a>.</p>
