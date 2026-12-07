@@ -29,36 +29,3 @@
   outline: 2px solid var(--cyan);
   outline-offset: 2px;
 }
-
-.chair-study {
-  margin: 22px 0 0;
-  border: 1px solid var(--line);
-  background: var(--panel);
-}
-.chair-study img {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-.chair-study figcaption {
-  padding: .65rem 1rem;
-  color: var(--muted);
-  font: .85rem/1.5 var(--mono);
-}
-.chair-notes p {
-  margin: .5rem 0 0;
-  color: var(--muted);
-  line-height: 1.65;
-}
-
-@media (max-width: 650px) {
-  .header nav {
-    flex-wrap: wrap;
-    justify-content: flex-start;
-    gap: .6rem 1rem;
-  }
-}
-
-@media print {
-  #chairs { display: none; }
-}
