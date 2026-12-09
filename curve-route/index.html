@@ -9,7 +9,7 @@ main{max-width:780px;margin:auto;padding:clamp(20px,6vw,60px)}h1{font:clamp(2.8r
 header p,small{color:#b8cdbd}.panel{background:#1b3b30;border:1px solid #436557;border-radius:18px;padding:20px;margin:24px 0}
 label{display:block;margin-top:12px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;width:100%;margin-top:7px}
 input,select{color:#fff;background:#102a22;border:1px solid #7aa08c}button{border:0;background:#c8f58a;color:#102a22;font-weight:700;cursor:pointer}
-button:disabled{opacity:.55;cursor:wait}a{color:#c8f58a}canvas{width:100%;height:clamp(190px,50vw,330px);background:#112b23;border-radius:10px;display:block}
+button:disabled{opacity:.55;cursor:wait}a{color:#c8f58a}.maps-link{display:inline-block;margin-top:16px;font-weight:700}.maps-note{display:block;margin-top:5px}canvas{width:100%;height:clamp(190px,50vw,330px);background:#112b23;border-radius:10px;display:block}
 [hidden]{display:none!important}:focus-visible{outline:2px solid #e2ffb9;outline-offset:3px}
 </style>
 <main>
@@ -28,11 +28,14 @@ button:disabled{opacity:.55;cursor:wait}a{color:#c8f58a}canvas{width:100%;height
 <h2 id="heading"></h2><p id="metrics"></p>
 <canvas id="map" role="img" aria-label="Outline of the selected driving route"></canvas>
 <label for="route">Compare alternatives</label><select id="route"></select>
+<a class="maps-link" id="maps" target="_blank" rel="noopener noreferrer">Open selected route in Google Maps</a>
+<small class="maps-note">Shares your start, destination, and route waypoints with Google Maps, which may recalculate the route.</small>
 </section>
 <footer><small>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · <a href="https://routing.openstreetmap.de/about.html">OSRM / FOSSGIS</a> · <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a></small></footer>
 </main>
 <script>
 const get = id => document.getElementById(id);
+let tripStart, tripEnd;
 let candidates = [], routes = [], destinationName = '', lastRouteRequest = 0;
 const radians = degrees => degrees * Math.PI / 180;
 const deltaLongitude = (a, b) => ((b - a + 540) % 360) - 180;
@@ -130,12 +133,31 @@ function draw(points) {
   });
 }
 
+function mapsUrl(points, start, end) {
+  const latLon = ([lon, lat]) => lat.toFixed(6) + ',' + lon.toFixed(6);
+  const lengths = [0];
+  for (let i = 1; i < points.length; i++) {
+    lengths.push(lengths[i - 1] + Math.hypot(...vector(points[i - 1], points[i])));
+  }
+  const total = lengths[lengths.length - 1];
+  const stops = new Set();
+  for (const fraction of [0.25, 0.5, 0.75]) {
+    const index = lengths.findIndex(length => length >= total * fraction);
+    if (index > 0 && index < points.length - 1) stops.add(latLon(points[index]));
+  }
+  const params = {api: '1', travelmode: 'driving', origin: latLon(start), destination: latLon(end)};
+  if (stops.size) params.waypoints = [...stops].join('|');
+  const query = Object.entries(params).map(([key, value]) => key + '=' + encodeURIComponent(value));
+  return 'https://www.google.com/maps/dir/?' + query.join('&');
+}
+
 function showRoute() {
   const route = routes[Number(get('route').value)];
   if (!route) return;
   get('heading').textContent = destinationName;
   get('metrics').textContent = `${(route.distance / 1609.344).toFixed(1)} mi · ${Math.round(route.duration / 60)} min · ${Math.round(route.score)}° of turning per km`;
   get('preview').hidden = false;
+  get('maps').href = mapsUrl(route.geometry.coordinates, tripStart, tripEnd);
   draw(route.geometry.coordinates);
 }
 
@@ -159,6 +181,8 @@ async function compare(destination) {
     .sort((a,b) => b.score - a.score || a.duration - b.duration);
   if (!routes.length) throw new Error('No driving route was found.');
   destinationName = destination.name;
+  tripStart = start;
+  tripEnd = destination.point;
   get('route').replaceChildren(...routes.map((_, i) => new Option(i ? 'Alternative ' + i : 'Curviest available', i)));
   get('status').textContent = routes.length > 1 ? 'Ranked ' + routes.length + ' routes by turning per kilometer.' : 'Only one driving route was available.';
   showRoute();
