@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curve Route</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#102a22;color:#f3faee;font:17px/1.5 system-ui,sans-serif}
+main{max-width:780px;margin:auto;padding:clamp(20px,6vw,60px)}h1{font:clamp(2.8rem,10vw,5rem)/1 Georgia,serif;margin:0}
+header p,small{color:#b8cdbd}.panel{background:#1b3b30;border:1px solid #436557;border-radius:18px;padding:20px;margin:24px 0}
+label{display:block;margin-top:12px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;width:100%;margin-top:7px}
+input,select{color:#fff;background:#102a22;border:1px solid #7aa08c}button{border:0;background:#c8f58a;color:#102a22;font-weight:700;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}a{color:#c8f58a}canvas{width:100%;height:clamp(190px,50vw,330px);background:#112b23;border-radius:10px;display:block}
+[hidden]{display:none!important}:focus-visible{outline:2px solid #e2ffb9;outline-offset:3px}
+</style>
+<main>
+<header><h1>Curve Route</h1><p>Find the curviest available drive to your destination.</p></header>
+<form id="search" class="panel">
+<label for="start">Starting coordinates <small>(optional)</small></label>
+<input id="start" placeholder="Leave blank to use your location" autocomplete="off">
+<label for="destination">Destination</label>
+<input id="destination" placeholder="Address, place, or latitude, longitude" required autocomplete="off">
+<button id="find">Find routes</button>
+<small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS.</small>
+<div id="matches" hidden><label for="choice">Choose a destination</label><select id="choice"></select><button type="button" id="compare">Compare driving routes</button></div>
+<p id="status" role="status"></p>
+</form>
+<section id="preview" class="panel" hidden>
+<h2 id="heading"></h2><p id="metrics"></p>
+<canvas id="map" role="img" aria-label="Outline of the selected driving route"></canvas>
+<label for="route">Compare alternatives</label><select id="route"></select>
+</section>
+<footer><small>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · <a href="https://routing.openstreetmap.de/about.html">OSRM / FOSSGIS</a> · <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a></small></footer>
+</main>
+<script>
+const get = id => document.getElementById(id);
+let candidates = [], routes = [], destinationName = '', lastRouteRequest = 0;
+const radians = degrees => degrees * Math.PI / 180;
+const deltaLongitude = (a, b) => ((b - a + 540) % 360) - 180;
+
+function coordinates(value) {
+  const match = value.match(/^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*,\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*$/);
+  if (!match) return null;
+  const lat = Number(match[1]), lon = Number(match[2]);
+  return Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? [lon, lat] : null;
+}
+
+async function json(url) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 18000);
+  try {
+    const response = await fetch(url, {signal: controller.signal});
+    if (!response.ok) throw new Error('The service did not return a result. Try again shortly.');
+    return await response.json();
+  } finally { clearTimeout(timeout); }
+}
+
+function locate() {
+  const manual = get('start').value.trim();
+  if (manual) {
+    const point = coordinates(manual);
+    if (!point) throw new Error('Enter starting coordinates as latitude, longitude.');
+    return Promise.resolve(point);
+  }
+  if (!navigator.geolocation) throw new Error('Location is unavailable. Enter starting coordinates.');
+  return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
+    position => resolve([position.coords.longitude, position.coords.latitude]),
+    () => reject(new Error('Couldn’t get your location. Allow Safari location access or enter starting coordinates.')),
+    { timeout: 12000, maximumAge: 30000 }
+  ));
+}
+
+function vector(a, b) {
+  return [radians(deltaLongitude(a[0], b[0])) * Math.cos(radians((a[1] + b[1]) / 2)),
+    radians(b[1] - a[1])];
+}
+
+function curvature(points, meters) {
+  let start = points[0], remaining = 50, previous = start, heading = null, total = 0;
+  for (const end of points.slice(1)) {
+    let [x, y] = vector(start, end);
+    let length = 6371000 * Math.hypot(x, y);
+    while (length >= remaining) {
+      const fraction = remaining / length;
+      const next = [((start[0] + deltaLongitude(start[0], end[0]) * fraction + 540) % 360) - 180,
+        start[1] + (end[1] - start[1]) * fraction];
+      const [dx, dy] = vector(previous, next);
+      const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+      if (heading !== null) {
+        const turn = Math.abs(deltaLongitude(heading, angle));
+        if (turn >= 4) total += Math.min(45, turn);
+      }
+      heading = angle;
+      previous = next;
+      length -= remaining;
+      remaining = 50;
+      start = next;
+    }
+    remaining -= length;
+    start = end;
+  }
+  return total * 1000 / Math.max(100, meters);
+}
+
+function draw(points) {
+  const canvas = get('map'), rect = canvas.getBoundingClientRect();
+  const ratio = Math.min(3, window.devicePixelRatio || 1);
+  canvas.width = Math.round(rect.width * ratio);
+  canvas.height = Math.round(rect.height * ratio);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(ratio, ratio);
+  const projected = points.map(point => vector(points[0], point));
+  const bounds = projected.reduce((b, [x,y]) =>
+    [Math.min(b[0],x), Math.max(b[1],x), Math.min(b[2],y), Math.max(b[3],y)], [0,0,0,0]);
+  const [left,right,bottom,top] = bounds;
+  const scale = Math.min(rect.width * .84 / Math.max(right-left, 1e-8),
+    rect.height * .8 / Math.max(top-bottom, 1e-8));
+  const pixels = projected.map(([x,y]) => [rect.width/2 + (x-(left+right)/2)*scale,
+    rect.height/2 - (y-(top+bottom)/2)*scale]);
+  ctx.strokeStyle = '#c8f58a';
+  ctx.lineWidth = 4;
+  ctx.lineJoin = ctx.lineCap = 'round';
+  ctx.beginPath();
+  pixels.forEach(([x,y], i) => i ? ctx.lineTo(x,y) : ctx.moveTo(x,y));
+  ctx.stroke();
+  [pixels[0], pixels[pixels.length-1]].forEach(([x,y], i) => {
+    ctx.beginPath();
+    ctx.fillStyle = i ? '#ffc58b' : '#fff';
+    ctx.arc(x,y,5,0,2*Math.PI);
+    ctx.fill();
+  });
+}
+
+function showRoute() {
+  const route = routes[Number(get('route').value)];
+  if (!route) return;
+  get('heading').textContent = destinationName;
+  get('metrics').textContent = `${(route.distance / 1609.344).toFixed(1)} mi · ${Math.round(route.duration / 60)} min · ${Math.round(route.score)}° of turning per km`;
+  get('preview').hidden = false;
+  draw(route.geometry.coordinates);
+}
+
+async function run(message, action) {
+  get('find').disabled = get('compare').disabled = true;
+  get('status').textContent = message;
+  try { await action(); }
+  catch (error) { get('status').textContent = error.name === 'AbortError' ? 'The request timed out. Try again.' : error.message; }
+  finally { get('find').disabled = get('compare').disabled = false; }
+}
+
+async function compare(destination) {
+  get('preview').hidden = true;
+  const start = await locate();
+  if (Date.now() - lastRouteRequest < 1000) throw new Error('Wait a moment before requesting another route.');
+  lastRouteRequest = Date.now();
+  const result = await json('https://routing.openstreetmap.de/routed-car/route/v1/driving/' +
+    start.join(',') + ';' + destination.point.join(',') + '?alternatives=3&overview=full&geometries=geojson');
+  routes = (result.routes || []).filter(route => route.geometry.coordinates.length > 1)
+    .map(route => Object.assign(route, {score: curvature(route.geometry.coordinates, route.distance)}))
+    .sort((a,b) => b.score - a.score || a.duration - b.duration);
+  if (!routes.length) throw new Error('No driving route was found.');
+  destinationName = destination.name;
+  get('route').replaceChildren(...routes.map((_, i) => new Option(i ? 'Alternative ' + i : 'Curviest available', i)));
+  get('status').textContent = routes.length > 1 ? 'Ranked ' + routes.length + ' routes by turning per kilometer.' : 'Only one driving route was available.';
+  showRoute();
+}
+
+get('search').addEventListener('submit', event => {
+  event.preventDefault();
+  if (get('find').disabled) return;
+  const name = get('destination').value.trim();
+  if (!name) return;
+  get('matches').hidden = get('preview').hidden = true;
+  const point = coordinates(name);
+  if (point) { run('Finding driving routes…', () => compare({name, point})); return; }
+  run('Searching destinations…', async () => {
+    const data = await json('https://photon.komoot.io/api/?limit=5&q=' + encodeURIComponent(name));
+    candidates = (data.features || []).map(({properties:p, geometry:g}) => ({
+      name: [...new Set([p.name, [p.street,p.housenumber].filter(Boolean).join(' '), p.city,p.state,p.country].filter(Boolean))].join(', '),
+      point: g.coordinates
+    }));
+    if (!candidates.length) throw new Error('No matches found. Try adding a city or entering coordinates.');
+    get('choice').replaceChildren(...candidates.map((item,i) => new Option(item.name,i)));
+    get('matches').hidden = false;
+    get('status').textContent = '';
+  });
+});
+get('compare').addEventListener('click', () => run('Finding driving routes…', () => compare(candidates[Number(get('choice').value)])));
+get('route').addEventListener('change', showRoute);
+window.addEventListener('resize', () => { if (!get('preview').hidden) showRoute(); });
+</script>
+</html>
