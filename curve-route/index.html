@@ -42,9 +42,9 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <input id="destination" placeholder="Address, place, or latitude, longitude" required autocomplete="off">
 <label for="fuel-interval">Fuel stop interval (miles) <small>(optional)</small></label>
 <input id="fuel-interval" type="number" inputmode="decimal" min="30" max="100" step="1" placeholder="50" aria-describedby="fuel-help">
-<small id="fuel-help">Enter 30–100 miles between fuel markers.</small>
+<small id="fuel-help">Enter 30–100 miles between planned gas station stops.</small>
 <button id="find">Find routes</button>
-<small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS.</small>
+<small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS. Fuel searches send route coordinates to OpenStreetMap's Overpass service.</small>
 <div id="matches" hidden><label for="choice">Choose a destination</label><select id="choice"></select><button type="button" id="compare">Compare driving routes</button></div>
 <p id="status" role="status"></p>
 </form>
@@ -56,7 +56,7 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <a class="maps-link" id="maps">Open selected route in Google Maps</a>
 <div id="maps-legs"></div>
 <small class="maps-note" id="maps-note"></small>
-<section id="fuel-plan" hidden><h3>Fuel stops</h3><p id="fuel-summary"></p><ol id="fuel-list"></ol></section>
+<section id="fuel-plan" hidden><h3>Fuel stops</h3><p id="fuel-summary" role="status"></p><p id="fuel-warning" role="alert" style="color:#ffe389;margin-top:8px"></p><ol id="fuel-list"></ol><button id="fuel-retry" type="button" hidden>Retry gas station search</button></section>
 </section>
 </div>
 <footer><small>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · <a href="https://routing.openstreetmap.de/about.html">OSRM / FOSSGIS</a> · <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a></small></footer>
@@ -64,6 +64,7 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <script>
 const get = id => document.getElementById(id);
 let tripStart, tripEnd;
+let fuelController, fuelTimer, displayedFuel = [];
 let candidates = [], routes = [], destinationName = '', lastRouteRequest = 0;
 const radians = degrees => degrees * Math.PI / 180;
 const deltaLongitude = (a, b) => ((b - a + 540) % 360) - 180;
@@ -214,6 +215,7 @@ function mapsSections(route, start, end, fuelStops, limit) {
 function showMaps(route, fuelStops) {
   const sections = mapsSections(route, tripStart, tripEnd, fuelStops, 3);
   const main = get('maps');
+  main.hidden = false;
   main.href = sections[0].url;
   main.textContent = sections.length > 1 ? 'Open Google Maps · Leg 1' : 'Open selected route in Google Maps';
   const extra = get('maps-legs');
@@ -237,48 +239,154 @@ function showMaps(route, fuelStops) {
   get('maps-note').textContent = (sections.length > 1 ?
     'Use the numbered legs in order for mobile browsers (up to three waypoints per link). ' +
     (fuelStops.length <= 9 ? 'The entire-route link is for the Google Maps app, not mobile browsers. ' : '') : '') +
-    (fuelStops.length ? 'Fuel markers are included in travel order; they are not verified gas stations. ' : '') +
+    (fuelStops.length ? 'Mapped gas station coordinates are included in travel order; confirm availability. ' : '') +
     'Google Maps receives route coordinates and may recalculate the roads.';
 }
 
-function planFuelStops(route, interval) {
-  const points = route.geometry.coordinates;
-  const lengths = routeLengths(points);
-  const total = lengths[lengths.length - 1];
-  const miles = route.distance / 1609.344;
-  const stops = [];
-  let index = 1;
-  for (let mile = interval; mile < miles && stops.length < 200; mile += interval) {
-    const target = total * mile / miles;
-    while (index < lengths.length - 1 && lengths[index] < target) index++;
-    stops.push({mile, point: interpolate(points, lengths, index, target)});
-  }
-  return stops;
+function fuelCandidates(data) {
+  if (data.remark || !Array.isArray(data.elements)) throw new Error('Fuel search returned incomplete data. Please retry.');
+  return data.elements.flatMap(item => {
+    const tags = item.tags || {}, location = item.center || item;
+    if (tags.amenity !== 'fuel' || ['private','no','customers_only'].includes(tags.access) ||
+        tags.disused === 'yes' || tags.abandoned === 'yes' || tags['fuel:gasoline'] === 'no' ||
+        tags['fuel:petrol'] === 'no' || !Number.isFinite(location.lat) || !Number.isFinite(location.lon)) return [];
+    return [{id: item.type + '/' + item.id, name: tags.name || tags.brand || tags.operator || 'Mapped gas station',
+      point: [location.lon, location.lat], hours: tags.opening_hours || ''}];
+  });
 }
 
-function showFuelPlan(route) {
-  const field = get('fuel-interval');
-  const interval = field.valueAsNumber;
-  const enabled = field.validity.valid && interval >= 30 && interval <= 100;
-  get('fuel-plan').hidden = !enabled;
-  if (!enabled) return [];
-  const stops = planFuelStops(route, interval);
-  get('fuel-summary').textContent = stops.length ?
-    (stops.length === 200 ? 'Showing up to 200 fuel markers. ' : '') +
-      'Yellow markers show where to look for fuel and are included in the Google Maps route. They are not confirmed gas stations. Check station availability before leaving.' :
-    'This route ends before your first fuel stop.';
-  get('fuel-list').replaceChildren(...stops.map(({mile, point}) => {
+function stationPositions(route, stations) {
+  const shape = route.geometry.coordinates;
+  const miles = route.distance / 1609.344;
+  const lengths = routeLengths(shape);
+  const total = lengths[lengths.length - 1];
+  if (!(total > 0) || !(miles > 0)) return [];
+  // Project each station onto the actual road geometry, not a straight line between stops.
+  const projected = [];
+  for (const station of stations) {
+    let best = Infinity, at = 0;
+    for (let i = 1; i < shape.length; i++) {
+      const a = shape[i - 1], b = shape[i];
+      const [x,y] = vector(a,b), [u,v] = vector(a,station.point);
+      const fraction = Math.max(0, Math.min(1, (x*u+y*v)/(x*x+y*y || 1)));
+      const distance = Math.hypot(u-x*fraction,v-y*fraction)*6371000;
+      if (distance < best) { best = distance; at = lengths[i-1]+fraction*(lengths[i]-lengths[i-1]); }
+    }
+    const mile = at / total * miles;
+    if (best <= 3218.688 && mile > .1 && mile < miles - .1) {
+      projected.push({...station,mile,offset:best/1609.344});
+    }
+  }
+  return projected.sort((a,b)=>a.mile-b.mile);
+}
+
+function chooseFuelStops(stations, miles, interval) {
+  const stops = [], warnings = [];
+  let last = 0;
+  while (miles - last > interval + .001) {
+    const available = stations.filter(p => p.mile > last + .1);
+    // Prefer a station before the requested interval, accounting for an approximate round-trip detour.
+    const within = available.filter(p => p.mile-last+p.offset <= interval);
+    let next;
+    if (within.length) {
+      next = within.reduce((a,b) => b.mile - 2*b.offset > a.mile - 2*a.offset ? b : a);
+    } else {
+      next = available[0];
+    }
+    if (!next) {
+      warnings.push('No mapped gas station found for the remaining ' + Math.round(miles-last) + ' route miles.');
+      break;
+    }
+    const previousOffset = stops.length ? stops[stops.length-1].offset : 0;
+    const estimated = next.mile-last+next.offset+previousOffset;
+    if (estimated > interval + .001) warnings.push('Gap before ' + next.name + ': at least ' + Math.round(next.mile-last) + ' route miles, plus any detour.');
+    stops.push(next);
+    last = next.mile;
+    if (stops.length >= 200) { warnings.push('Fuel plan limited to 200 stops; split the trip.'); break; }
+  }
+  return {stops,warnings};
+}
+
+async function loadFuelStations(route, signal) {
+  const miles = route.distance / 1609.344;
+  if (miles > 1200) throw new Error('For fuel searches over 1,200 miles, split the trip into shorter routes.');
+  const samples = sampleRoute(route.geometry.coordinates, Math.max(2, Math.ceil(miles)+1));
+  const stations = new Map();
+  for (let i = 0; i < samples.length-1; i += 80) {
+    const line = samples.slice(i,i+81).map(([lon,lat]) => lat.toFixed(5)+','+lon.toFixed(5)).join(',');
+    const query = '[out:json][timeout:25];nwr["amenity"="fuel"](around:4200,'+line+');out center;';
+    const response = await fetch('https://overpass-api.de/api/interpreter', {method:'POST',
+      body:new URLSearchParams({data:query}),signal});
+    if (!response.ok) throw new Error('Gas station lookup unavailable. Try again shortly.');
+    for (const station of fuelCandidates(await response.json())) stations.set(station.id,station);
+  }
+  return stationPositions(route,[...stations.values()]);
+}
+
+function fuelSearchLink(point, name) {
+  const link = document.createElement('a');
+  link.href = 'https://www.google.com/maps/search/?api=1&query='+
+    encodeURIComponent(point[1].toFixed(6)+','+point[0].toFixed(6));
+  link.textContent = name;
+  return link;
+}
+
+function renderFuel(route, plan) {
+  const {stops,warnings} = plan;
+  displayedFuel = stops;
+  const list = get('fuel-list');
+  list.replaceChildren(...stops.map((stop,i) => {
     const row = document.createElement('li');
-    const link = document.createElement('a');
-    link.textContent = 'Find gas near mile ' + Number(mile.toFixed(2));
-    link.href = 'https://www.google.com/maps/search/?api=1&query=' +
-      encodeURIComponent('gas stations near ' + point[1].toFixed(5) + ', ' + point[0].toFixed(5));
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    row.append(link);
+    row.append(fuelSearchLink(stop.point,stop.name));
+    const details = document.createElement('small');
+    details.style.display = 'block';
+    details.textContent = 'Route mile '+stop.mile.toFixed(1)+' · '+stop.offset.toFixed(1)+
+      ' mi straight-line distance from route'+(stop.hours?' · Listed hours: '+stop.hours:'');
+    row.append(details);
     return row;
   }));
-  return stops;
+  get('fuel-summary').textContent = stops.length ?
+    stops.length+' mapped gas station'+(stops.length===1?'':'s')+' included in Google Maps. Confirm hours, fuel grade and detours before departure.' :
+    (warnings.length?'No suitable mapped gas stations were found.':'Destination is within your selected fuel interval.');
+  get('fuel-warning').textContent = warnings.length ? 'Fuel range warning: '+warnings.join(' ')+' Do not rely on this plan alone.' : '';
+  get('fuel-retry').hidden = true;
+  showMaps(route,stops);
+  if(warnings.length) get('maps-note').textContent += ' Fuel plan has gaps; review warnings before navigating.';
+  draw(route.geometry.coordinates,stops);
+}
+
+async function showFuelPlan(route) {
+  if (fuelController) fuelController.abort();
+  const controller = new AbortController();
+  fuelController = controller;
+  const field = get('fuel-interval'), interval = field.valueAsNumber;
+  const enabled = field.validity.valid && interval >= 30 && interval <= 100;
+  const miles = route.distance / 1609.344;
+  get('fuel-plan').hidden = !enabled;
+  get('fuel-list').replaceChildren();
+  get('fuel-warning').textContent = '';
+  get('fuel-retry').hidden = true;
+  displayedFuel = [];
+  if (!enabled) { showMaps(route,[]); draw(route.geometry.coordinates,[]); return; }
+  if (miles <= interval) { renderFuel(route,{stops:[],warnings:[]}); return; }
+  get('maps').hidden = true;
+  get('maps-legs').replaceChildren();
+  get('maps-note').textContent = 'Finding actual fuel stations before creating navigation links…';
+  get('fuel-summary').textContent = 'Searching OpenStreetMap for gas stations along the selected route…';
+  draw(route.geometry.coordinates,[]);
+  const timeout = setTimeout(()=>controller.abort(),90000);
+  const isCurrent = () => fuelController===controller && !get('preview').hidden;
+  try {
+    if (!route.fuelStations) route.fuelStations = await loadFuelStations(route,controller.signal);
+    if (!isCurrent() || controller.signal.aborted) return;
+    renderFuel(route,chooseFuelStops(route.fuelStations,miles,interval));
+  } catch(error) {
+    if (!isCurrent()) return;
+    get('fuel-summary').textContent = error.name==='AbortError'?'Fuel search timed out.':error.message;
+    get('fuel-warning').textContent = 'No fuel locations have been assumed. Retry or clear the fuel interval to navigate without a fuel plan.';
+    get('fuel-retry').hidden = false;
+    get('maps-note').textContent = 'Navigation links are paused until fuel lookup succeeds or the fuel interval is cleared.';
+  } finally { clearTimeout(timeout); }
 }
 
 function showRoute() {
@@ -289,9 +397,7 @@ function showRoute() {
   get('duration').textContent = Math.round(route.duration / 60) + ' min';
   get('score').textContent = Math.round(route.score) + '°';
   get('preview').hidden = false;
-  const fuelStops = showFuelPlan(route);
-  showMaps(route, fuelStops);
-  draw(route.geometry.coordinates, fuelStops);
+  showFuelPlan(route);
 }
 
 async function run(message, action) {
@@ -365,6 +471,8 @@ function detourPoints(route) {
 
 async function compare(destination) {
   get('preview').hidden = true;
+  if (fuelController) { fuelController.abort(); fuelController = null; }
+  clearTimeout(fuelTimer);
   const start = await locate();
   const initial = await requestRoutes([start, destination.point], 3);
   if (!initial.length) throw new Error('No driving route was found.');
@@ -406,6 +514,8 @@ get('search').addEventListener('submit', event => {
   const name = get('destination').value.trim();
   if (!name) return;
   get('matches').hidden = get('preview').hidden = true;
+  if (fuelController) { fuelController.abort(); fuelController = null; }
+  clearTimeout(fuelTimer);
   const point = coordinates(name);
   if (point) { run('Finding driving routes…', () => compare({name, point})); return; }
   run('Searching destinations…', async () => {
@@ -422,7 +532,17 @@ get('search').addEventListener('submit', event => {
 });
 get('compare').addEventListener('click', () => run('Finding driving routes…', () => compare(candidates[Number(get('choice').value)])));
 get('route').addEventListener('change', showRoute);
-get('fuel-interval').addEventListener('input', () => { if (!get('preview').hidden) showRoute(); });
-window.addEventListener('resize', () => { if (!get('preview').hidden) showRoute(); });
+get('fuel-interval').addEventListener('input', () => {
+  clearTimeout(fuelTimer);
+  if (get('preview').hidden) return;
+  if (fuelController) { fuelController.abort(); fuelController = null; }
+  get('maps').hidden = true;
+  get('maps-legs').replaceChildren();
+  fuelTimer = setTimeout(() => { if (!get('preview').hidden) showRoute(); }, 500);
+});
+get('fuel-retry').addEventListener('click',showRoute);
+window.addEventListener('resize', () => {
+  if (!get('preview').hidden && routes[Number(get('route').value)]) draw(routes[Number(get('route').value)].geometry.coordinates,displayedFuel);
+});
 </script>
 </html>
