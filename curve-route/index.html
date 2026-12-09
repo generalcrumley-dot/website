@@ -86,6 +86,33 @@ async function json(url) {
   } finally { clearTimeout(timeout); }
 }
 
+let locationSequence = 0;
+let pendingNativeLocation = null;
+window.curveRouteLocationResult = (id, lon, lat, error) => {
+  const request = pendingNativeLocation;
+  if (!request || request.id !== id) return;
+  pendingNativeLocation = null;
+  clearTimeout(request.timer);
+  if (error || !Number.isFinite(lon) || !Number.isFinite(lat)) {
+    request.reject(new Error(error || 'Android returned an invalid location.'));
+  } else {
+    request.resolve([lon,lat]);
+  }
+};
+
+function nativeLocate() {
+  return new Promise((resolve,reject) => {
+    const id = String(Date.now()*100 + (++locationSequence % 100));
+    const timer = setTimeout(() => {
+      if (!pendingNativeLocation || pendingNativeLocation.id !== id) return;
+      pendingNativeLocation = null;
+      reject(new Error('Android location timed out. Check app permissions and try again, or enter starting coordinates.'));
+    }, 75000);
+    pendingNativeLocation = {id,resolve,reject,timer};
+    window.location.href = '/website/curve-route/native-location?id=' + encodeURIComponent(id);
+  });
+}
+
 function locate() {
   const manual = get('start').value.trim();
   if (manual) {
@@ -93,11 +120,12 @@ function locate() {
     if (!point) throw new Error('Enter starting coordinates as latitude, longitude.');
     return Promise.resolve(point);
   }
+  if (navigator.userAgent.includes('CurveRouteNative/1.2')) return nativeLocate();
   if (!navigator.geolocation) throw new Error('Location is unavailable. Enter starting coordinates.');
   return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
     position => resolve([position.coords.longitude, position.coords.latitude]),
-    () => reject(new Error('Couldn’t get your location. Allow Safari location access or enter starting coordinates.')),
-    { timeout: 12000, maximumAge: 30000 }
+    error => reject(new Error(error.code === 1 ? 'Location permission denied. Allow location access in your browser or Android app settings, or enter starting coordinates.' : error.code === 3 ? 'Location timed out. Try outdoors or enter starting coordinates.' : 'Location unavailable. Turn on device location or enter starting coordinates.')),
+    { timeout: 30000, maximumAge: 30000, enableHighAccuracy: false }
   ));
 }
 
@@ -484,7 +512,9 @@ async function compare(destination) {
   get('preview').hidden = true;
   if (fuelController) { fuelController.abort(); fuelController = null; }
   clearTimeout(fuelTimer);
+  get('status').textContent = 'Getting your location… Allow location access if prompted.';
   const start = await locate();
+  get('status').textContent = 'Finding driving routes…';
   const initial = await requestRoutes([start, destination.point], 3);
   if (!initial.length) throw new Error('No driving route was found.');
   const baseline = initial[0];
