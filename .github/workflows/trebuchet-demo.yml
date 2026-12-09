@@ -1,10 +1,5 @@
 name: Build Trebuchet Lab browser demo APK
 on:
-  push:
-    branches: [main]
-    paths:
-      - trebuchet-lab.html
-      - .github/workflows/trebuchet-demo.yml
   workflow_dispatch:
 permissions:
   contents: write
