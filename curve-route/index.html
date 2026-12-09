@@ -24,7 +24,7 @@ input,select{color:var(--ink);background:#111315;border:1px solid #62666a}
 button,.maps-link{border:0;background:var(--accent);color:#21120e;font-weight:800;cursor:pointer}
 button{margin:14px 0 8px}button:disabled{opacity:.55;cursor:wait}
 a{color:#ffae93}.maps-link{display:inline-block;margin-top:16px;padding:11px 15px;border-radius:8px;text-decoration:none}
-.maps-note{display:block;margin-top:8px}#fuel-plan{margin-top:18px;border-top:1px solid var(--line)}#fuel-list{padding-left:26px}#fuel-list li{margin-top:8px}#status:not(:empty){margin-top:10px}
+.maps-note{display:block;margin-top:8px}#maps-legs .maps-link{display:block;margin-top:8px;width:fit-content}#fuel-plan{margin-top:18px;border-top:1px solid var(--line)}#fuel-list{padding-left:26px}#fuel-list li{margin-top:8px}#status:not(:empty){margin-top:10px}
 canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;background-image:linear-gradient(#33363a65 1px,transparent 1px),linear-gradient(90deg,#33363a65 1px,transparent 1px);background-size:24px 24px;border:1px solid var(--line);border-radius:10px;display:block}
 .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
 .stats div{background:#25262a;padding:9px;border-radius:8px}.stats dt{font-size:.76rem;color:var(--muted)}.stats dd{margin:0;font-size:clamp(1rem,3vw,1.45rem);font-weight:800}
@@ -53,8 +53,9 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <dl class="stats"><div><dt>Distance</dt><dd id="distance"></dd></div><div><dt>Drive time</dt><dd id="duration"></dd></div><div><dt>Turning per km</dt><dd id="score"></dd></div></dl>
 <canvas id="map" role="img" aria-label="Outline of the selected driving route"></canvas>
 <label for="route">Compare alternatives</label><select id="route"></select>
-<a class="maps-link" id="maps" target="_blank" rel="noopener noreferrer">Open selected route in Google Maps</a>
-<small class="maps-note">Shares your start, destination, and route waypoints with Google Maps, which may recalculate the route.</small>
+<a class="maps-link" id="maps">Open selected route in Google Maps</a>
+<div id="maps-legs"></div>
+<small class="maps-note" id="maps-note"></small>
 <section id="fuel-plan" hidden><h3>Fuel stops</h3><p id="fuel-summary"></p><ol id="fuel-list"></ol></section>
 </section>
 </div>
@@ -167,22 +168,77 @@ function draw(points, fuelStops) {
   }
 }
 
-function mapsUrl(points, start, end) {
+function mapsUrl(start, end, stops) {
   const latLon = ([lon, lat]) => lat.toFixed(6) + ',' + lon.toFixed(6);
-  const lengths = [0];
-  for (let i = 1; i < points.length; i++) {
-    lengths.push(lengths[i - 1] + Math.hypot(...vector(points[i - 1], points[i])));
-  }
-  const total = lengths[lengths.length - 1];
-  const stops = new Set();
-  for (const fraction of [0.25, 0.5, 0.75]) {
-    const index = lengths.findIndex(length => length >= total * fraction);
-    if (index > 0 && index < points.length - 1) stops.add(latLon(points[index]));
-  }
   const params = {api: '1', travelmode: 'driving', origin: latLon(start), destination: latLon(end)};
-  if (stops.size) params.waypoints = [...stops].join('|');
-  const query = Object.entries(params).map(([key, value]) => key + '=' + encodeURIComponent(value));
-  return 'https://www.google.com/maps/dir/?' + query.join('&');
+  if (stops.length) params.waypoints = stops.map(latLon).join('|');
+  return 'https://www.google.com/maps/dir/?' + Object.entries(params)
+    .map(([key, value]) => key + '=' + encodeURIComponent(value)).join('&');
+}
+
+function mapsSections(route, start, end, fuelStops, limit) {
+  const points = route.geometry.coordinates;
+  const miles = route.distance / 1609.344;
+  const lengths = routeLengths(points);
+  const total = lengths[lengths.length - 1];
+  const sections = [];
+  let cursor = 0, from = {mile: 0, point: start};
+  const finish = {mile: miles, point: end};
+  while (true) {
+    const remaining = fuelStops.length - cursor;
+    const split = remaining > limit;
+    const through = fuelStops.slice(cursor, cursor + limit);
+    const to = split ? fuelStops[cursor + limit] : finish;
+    const stops = through.slice();
+    // Spare slots retain route-shaping points, without displacing fuel stops.
+    const span = to.mile - from.mile;
+    for (const fraction of [0.25, 0.5, 0.75]) {
+      if (stops.length >= limit || stops.length >= through.length + 3 || !(span > 0) || !(total > 0)) break;
+      const mile = from.mile + span * fraction;
+      const target = total * mile / miles;
+      const index = Math.max(1, lengths.findIndex(length => length >= target));
+      const point = interpolate(points, lengths, index, target);
+      const near = [from, to, ...stops].some(stop => Math.abs(stop.mile - mile) < Math.min(1, span / 20) ||
+        Math.hypot(...vector(stop.point, point)) * 6371000 < 50);
+      if (!near) stops.push({mile, point});
+    }
+    stops.sort((a,b) => a.mile - b.mile);
+    sections.push({from, to, through, stops, url: mapsUrl(from.point, to.point, stops.map(stop => stop.point))});
+    if (!split) break;
+    cursor += limit + 1;
+    from = to;
+  }
+  return sections;
+}
+
+function showMaps(route, fuelStops) {
+  const sections = mapsSections(route, tripStart, tripEnd, fuelStops, 3);
+  const main = get('maps');
+  main.href = sections[0].url;
+  main.textContent = sections.length > 1 ? 'Open Google Maps · Leg 1' : 'Open selected route in Google Maps';
+  const extra = get('maps-legs');
+  extra.replaceChildren();
+  for (let i = 1; i < sections.length; i++) {
+    const section = sections[i];
+    const link = document.createElement('a');
+    link.className = 'maps-link';
+    link.href = section.url;
+    link.textContent = 'Open Google Maps · Leg ' + (i + 1) + ' (mile ' +
+      Math.round(section.from.mile) + '–' + Math.round(section.to.mile) + ')';
+    extra.append(link);
+  }
+  if (sections.length > 1 && fuelStops.length <= 9) {
+    const native = document.createElement('a');
+    native.className = 'maps-link';
+    native.href = mapsSections(route, tripStart, tripEnd, fuelStops, 9)[0].url;
+    native.textContent = 'Open entire route in Google Maps app';
+    extra.prepend(native);
+  }
+  get('maps-note').textContent = (sections.length > 1 ?
+    'Use the numbered legs in order for mobile browsers (up to three waypoints per link). ' +
+    (fuelStops.length <= 9 ? 'The entire-route link is for the Google Maps app, not mobile browsers. ' : '') : '') +
+    (fuelStops.length ? 'Fuel markers are included in travel order; they are not verified gas stations. ' : '') +
+    'Google Maps receives route coordinates and may recalculate the roads.';
 }
 
 function planFuelStops(route, interval) {
@@ -209,7 +265,7 @@ function showFuelPlan(route) {
   const stops = planFuelStops(route, interval);
   get('fuel-summary').textContent = stops.length ?
     (stops.length === 200 ? 'Showing up to 200 fuel markers. ' : '') +
-      'Yellow markers show where to look for fuel. Check station availability before leaving.' :
+      'Yellow markers show where to look for fuel and are included in the Google Maps route. They are not confirmed gas stations. Check station availability before leaving.' :
     'This route ends before your first fuel stop.';
   get('fuel-list').replaceChildren(...stops.map(({mile, point}) => {
     const row = document.createElement('li');
@@ -233,8 +289,9 @@ function showRoute() {
   get('duration').textContent = Math.round(route.duration / 60) + ' min';
   get('score').textContent = Math.round(route.score) + '°';
   get('preview').hidden = false;
-  get('maps').href = mapsUrl(route.geometry.coordinates, tripStart, tripEnd);
-  draw(route.geometry.coordinates, showFuelPlan(route));
+  const fuelStops = showFuelPlan(route);
+  showMaps(route, fuelStops);
+  draw(route.geometry.coordinates, fuelStops);
 }
 
 async function run(message, action) {
