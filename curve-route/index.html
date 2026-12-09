@@ -283,10 +283,11 @@ function stationPositions(route, stations) {
 function chooseFuelStops(stations, miles, interval) {
   const stops = [], warnings = [];
   let last = 0;
-  while (miles - last > interval + .001) {
+  while (miles - last + (stops.length ? stops[stops.length-1].offset : 0) > interval + .001) {
+    const previousOffset = stops.length ? stops[stops.length-1].offset : 0;
     const available = stations.filter(p => p.mile > last + .1);
-    // Prefer a station before the requested interval, accounting for an approximate round-trip detour.
-    const within = available.filter(p => p.mile-last+p.offset <= interval);
+    // Prefer a station before the requested interval, including approximate detour distance.
+    const within = available.filter(p => p.mile-last+p.offset+previousOffset <= interval);
     let next;
     if (within.length) {
       next = within.reduce((a,b) => b.mile - 2*b.offset > a.mile - 2*a.offset ? b : a);
@@ -297,7 +298,6 @@ function chooseFuelStops(stations, miles, interval) {
       warnings.push('No mapped gas station found for the remaining ' + Math.round(miles-last) + ' route miles.');
       break;
     }
-    const previousOffset = stops.length ? stops[stops.length-1].offset : 0;
     const estimated = next.mile-last+next.offset+previousOffset;
     if (estimated > interval + .001) warnings.push('Gap before ' + next.name + ': at least ' + Math.round(next.mile-last) + ' route miles, plus any detour.');
     stops.push(next);
@@ -367,7 +367,18 @@ async function showFuelPlan(route) {
   get('fuel-warning').textContent = '';
   get('fuel-retry').hidden = true;
   displayedFuel = [];
-  if (!enabled) { showMaps(route,[]); draw(route.geometry.coordinates,[]); return; }
+  if (!enabled) {
+    if (field.value !== '' || field.validity.badInput) {
+      get('fuel-plan').hidden = false;
+      get('maps').hidden = true;
+      get('maps-legs').replaceChildren();
+      get('fuel-summary').textContent = 'Enter a fuel interval of 30–100 miles or clear the field.';
+      get('maps-note').textContent = 'Navigation links are paused until the fuel interval is valid.';
+      draw(route.geometry.coordinates,[]);
+      return;
+    }
+    showMaps(route,[]); draw(route.geometry.coordinates,[]); return;
+  }
   if (miles <= interval) { renderFuel(route,{stops:[],warnings:[]}); return; }
   get('maps').hidden = true;
   get('maps-legs').replaceChildren();
