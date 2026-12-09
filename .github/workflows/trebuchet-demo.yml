@@ -1,0 +1,74 @@
+name: Build Trebuchet Lab browser demo APK
+on:
+  push:
+    branches: [main]
+    paths:
+      - trebuchet-lab.html
+      - .github/workflows/trebuchet-demo.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package the educational browser demo
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/assets build/classes build/dex
+          cp trebuchet-lab.html build/assets/index.html
+          cat > build/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="io.github.generalcrumley.trebuchetdemo"
+              android:versionCode="1" android:versionName="0.4">
+            <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35" />
+            <application android:label="Trebuchet Lab Demo" android:allowBackup="false"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > build/MainActivity.java <<'EOF'
+          package io.github.generalcrumley.trebuchetdemo;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebView;
+
+          public final class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  WebView demo = new WebView(this);
+                  demo.getSettings().setJavaScriptEnabled(true);
+                  demo.getSettings().setDomStorageEnabled(true);
+                  demo.getSettings().setAllowFileAccess(false);
+                  demo.getSettings().setAllowContentAccess(false);
+                  setContentView(demo);
+                  demo.loadUrl("file:///android_asset/index.html");
+              }
+          }
+          EOF
+          tools="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          sdk="$ANDROID_SDK_ROOT/platforms/android-35/android.jar"
+          test -f "$sdk"
+          "$tools/aapt2" link -I "$sdk" --manifest build/AndroidManifest.xml -A build/assets -o build/unsigned.apk
+          javac --release 8 -classpath "$sdk" -d build/classes build/MainActivity.java
+          "$tools/d8" --lib "$sdk" --min-api 23 --output build/dex build/classes/io/github/generalcrumley/trebuchetdemo/MainActivity.class
+          (cd build/dex && zip -q -0 ../unsigned.apk classes.dex)
+          "$tools/zipalign" -f 4 build/unsigned.apk build/aligned.apk
+          keytool -genkeypair -keystore build/demo.jks -storepass android -keypass android -alias demo -keyalg RSA -keysize 2048 -validity 3650 -dname "CN=Trebuchet Lab Demo"
+          "$tools/apksigner" sign --ks build/demo.jks --ks-pass pass:android --out build/trebuchet-lab-demo.apk build/aligned.apk
+          "$tools/apksigner" verify build/trebuchet-lab-demo.apk
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create trebuchet-demo-v0.4 build/trebuchet-lab-demo.apk --target "$GITHUB_SHA" --title "Trebuchet Lab Demo v0.4" --notes "Android preview of the educational browser demo. Signed with a preview key." --prerelease
