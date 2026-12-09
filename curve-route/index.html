@@ -24,7 +24,7 @@ input,select{color:var(--ink);background:#111315;border:1px solid #62666a}
 button,.maps-link{border:0;background:var(--accent);color:#21120e;font-weight:800;cursor:pointer}
 button{margin:14px 0 8px}button:disabled{opacity:.55;cursor:wait}
 a{color:#ffae93}.maps-link{display:inline-block;margin-top:16px;padding:11px 15px;border-radius:8px;text-decoration:none}
-.maps-note{display:block;margin-top:8px}#status:not(:empty){margin-top:10px}
+.maps-note{display:block;margin-top:8px}#fuel-plan{margin-top:18px;border-top:1px solid var(--line)}#fuel-list{padding-left:26px}#fuel-list li{margin-top:8px}#status:not(:empty){margin-top:10px}
 canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;background-image:linear-gradient(#33363a65 1px,transparent 1px),linear-gradient(90deg,#33363a65 1px,transparent 1px);background-size:24px 24px;border:1px solid var(--line);border-radius:10px;display:block}
 .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
 .stats div{background:#25262a;padding:9px;border-radius:8px}.stats dt{font-size:.76rem;color:var(--muted)}.stats dd{margin:0;font-size:clamp(1rem,3vw,1.45rem);font-weight:800}
@@ -40,6 +40,9 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <input id="start" placeholder="Leave blank to use your location" autocomplete="off">
 <label for="destination">Destination</label>
 <input id="destination" placeholder="Address, place, or latitude, longitude" required autocomplete="off">
+<label for="fuel-interval">Fuel stop interval (miles) <small>(optional)</small></label>
+<input id="fuel-interval" type="number" inputmode="decimal" min="1" step="any" placeholder="50" aria-describedby="fuel-help">
+<small id="fuel-help">Marks places to look for fuel along the route.</small>
 <button id="find">Find routes</button>
 <small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS.</small>
 <div id="matches" hidden><label for="choice">Choose a destination</label><select id="choice"></select><button type="button" id="compare">Compare driving routes</button></div>
@@ -52,6 +55,7 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <label for="route">Compare alternatives</label><select id="route"></select>
 <a class="maps-link" id="maps" target="_blank" rel="noopener noreferrer">Open selected route in Google Maps</a>
 <small class="maps-note">Shares your start, destination, and route waypoints with Google Maps, which may recalculate the route.</small>
+<section id="fuel-plan" hidden><h3>Fuel stops</h3><p id="fuel-summary"></p><ol id="fuel-list"></ol></section>
 </section>
 </div>
 <footer><small>© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · <a href="https://routing.openstreetmap.de/about.html">OSRM / FOSSGIS</a> · <a href="https://www.openstreetmap.org/fixthemap">Fix the map</a></small></footer>
@@ -127,7 +131,7 @@ function curvature(points, meters) {
   return total * 1000 / Math.max(100, meters);
 }
 
-function draw(points) {
+function draw(points, fuelStops) {
   const canvas = get('map'), rect = canvas.getBoundingClientRect();
   const ratio = Math.min(3, window.devicePixelRatio || 1);
   canvas.width = Math.round(rect.width * ratio);
@@ -154,6 +158,13 @@ function draw(points) {
     ctx.arc(x,y,5,0,2*Math.PI);
     ctx.fill();
   });
+  for (const stop of fuelStops) {
+    const [x, y] = vector(points[0], stop.point);
+    ctx.beginPath();
+    ctx.fillStyle = '#ffe389';
+    ctx.arc(rect.width/2 + (x-(left+right)/2)*scale, rect.height/2 - (y-(top+bottom)/2)*scale, 5, 0, 2*Math.PI);
+    ctx.fill();
+  }
 }
 
 function mapsUrl(points, start, end) {
@@ -174,6 +185,46 @@ function mapsUrl(points, start, end) {
   return 'https://www.google.com/maps/dir/?' + query.join('&');
 }
 
+function planFuelStops(route, interval) {
+  const points = route.geometry.coordinates;
+  const lengths = routeLengths(points);
+  const total = lengths[lengths.length - 1];
+  const miles = route.distance / 1609.344;
+  const stops = [];
+  let index = 1;
+  for (let mile = interval; mile < miles && stops.length < 200; mile += interval) {
+    const target = total * mile / miles;
+    while (index < lengths.length - 1 && lengths[index] < target) index++;
+    stops.push({mile, point: interpolate(points, lengths, index, target)});
+  }
+  return stops;
+}
+
+function showFuelPlan(route) {
+  const field = get('fuel-interval');
+  const interval = field.valueAsNumber;
+  const enabled = field.validity.valid && interval >= 1;
+  get('fuel-plan').hidden = !enabled;
+  if (!enabled) return [];
+  const stops = planFuelStops(route, interval);
+  get('fuel-summary').textContent = stops.length ?
+    (stops.length === 200 ? 'Showing up to 200 fuel markers. ' : '') +
+      'Yellow markers show where to look for fuel. Check station availability before leaving.' :
+    'This route ends before your first fuel stop.';
+  get('fuel-list').replaceChildren(...stops.map(({mile, point}) => {
+    const row = document.createElement('li');
+    const link = document.createElement('a');
+    link.textContent = 'Find gas near mile ' + Number(mile.toFixed(2));
+    link.href = 'https://www.google.com/maps/search/?api=1&query=' +
+      encodeURIComponent('gas stations near ' + point[1].toFixed(5) + ', ' + point[0].toFixed(5));
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    row.append(link);
+    return row;
+  }));
+  return stops;
+}
+
 function showRoute() {
   const route = routes[Number(get('route').value)];
   if (!route) return;
@@ -183,7 +234,7 @@ function showRoute() {
   get('score').textContent = Math.round(route.score) + '°';
   get('preview').hidden = false;
   get('maps').href = mapsUrl(route.geometry.coordinates, tripStart, tripEnd);
-  draw(route.geometry.coordinates);
+  draw(route.geometry.coordinates, showFuelPlan(route));
 }
 
 async function run(message, action) {
@@ -207,20 +258,29 @@ async function requestRoutes(points, alternatives) {
   return (result.routes || []).filter(route => route.geometry.coordinates.length > 1);
 }
 
-function sampleRoute(points, count) {
+function routeLengths(points) {
   const lengths = [0];
   for (let i = 1; i < points.length; i++) {
     lengths.push(lengths[i - 1] + 6371000 * Math.hypot(...vector(points[i - 1], points[i])));
   }
+  return lengths;
+}
+
+function interpolate(points, lengths, index, distance) {
+  const fraction = (distance - lengths[index - 1]) / (lengths[index] - lengths[index - 1] || 1);
+  const a = points[index - 1], b = points[index];
+  return [((a[0] + deltaLongitude(a[0], b[0]) * fraction + 540) % 360) - 180,
+    a[1] + (b[1] - a[1]) * fraction];
+}
+
+function sampleRoute(points, count) {
+  const lengths = routeLengths(points);
   const total = lengths[lengths.length - 1];
   let index = 1;
   return Array.from({length: count}, (_, i) => {
     const distance = total * i / (count - 1);
     while (index < lengths.length - 1 && lengths[index] < distance) index++;
-    const fraction = (distance - lengths[index - 1]) / (lengths[index] - lengths[index - 1] || 1);
-    const a = points[index - 1], b = points[index];
-    return [((a[0] + deltaLongitude(a[0], b[0]) * fraction + 540) % 360) - 180,
-      a[1] + (b[1] - a[1]) * fraction];
+    return interpolate(points, lengths, index, distance);
   });
 }
 
@@ -305,6 +365,7 @@ get('search').addEventListener('submit', event => {
 });
 get('compare').addEventListener('click', () => run('Finding driving routes…', () => compare(candidates[Number(get('choice').value)])));
 get('route').addEventListener('change', showRoute);
+get('fuel-interval').addEventListener('input', () => { if (!get('preview').hidden) showRoute(); });
 window.addEventListener('resize', () => { if (!get('preview').hidden) showRoute(); });
 </script>
 </html>
