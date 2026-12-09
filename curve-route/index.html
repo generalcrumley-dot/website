@@ -194,22 +194,92 @@ async function run(message, action) {
   finally { get('find').disabled = get('compare').disabled = false; }
 }
 
+const desiredRouteCount = 4;
+
+async function requestRoutes(points, alternatives) {
+  const delay = 1050 - (Date.now() - lastRouteRequest);
+  if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+  lastRouteRequest = Date.now();
+  const query = '?alternatives=' + alternatives + '&overview=full&geometries=geojson&continue_straight=true';
+  const radiuses = points.length === 3 ? '&radiuses=unlimited;2000;unlimited' : '';
+  const result = await json('https://routing.openstreetmap.de/routed-car/route/v1/driving/' +
+    points.map(point => point.join(',')).join(';') + query + radiuses);
+  return (result.routes || []).filter(route => route.geometry.coordinates.length > 1);
+}
+
+function sampleRoute(points, count) {
+  const lengths = [0];
+  for (let i = 1; i < points.length; i++) {
+    lengths.push(lengths[i - 1] + 6371000 * Math.hypot(...vector(points[i - 1], points[i])));
+  }
+  const total = lengths[lengths.length - 1];
+  let index = 1;
+  return Array.from({length: count}, (_, i) => {
+    const distance = total * i / (count - 1);
+    while (index < lengths.length - 1 && lengths[index] < distance) index++;
+    const fraction = (distance - lengths[index - 1]) / (lengths[index] - lengths[index - 1] || 1);
+    const a = points[index - 1], b = points[index];
+    return [((a[0] + deltaLongitude(a[0], b[0]) * fraction + 540) % 360) - 180,
+      a[1] + (b[1] - a[1]) * fraction];
+  });
+}
+
+function isDistinct(samples, otherSamples, threshold) {
+  function hasDifferentSection(a, b) {
+    return a.filter(point => b.every(other =>
+      6371000 * Math.hypot(...vector(point, other)) > threshold)).length >= 5;
+  }
+  return hasDifferentSection(samples, otherSamples) && hasDifferentSection(otherSamples, samples);
+}
+
+function detourPoints(route) {
+  const samples = sampleRoute(route.geometry.coordinates, 5);
+  return [[2, 1, .13], [2, -1, .13], [1, 1, .17], [3, -1, .17],
+    [1, -1, .17], [3, 1, .17], [2, 1, .27], [2, -1, .27]].map(([i, side, fraction]) => {
+    const point = samples[i];
+    const [x, y] = vector(samples[i - 1], samples[i + 1]);
+    const length = Math.hypot(x, y) || 1;
+    const offset = Math.min(25000, Math.max(250, route.distance * fraction)) * side / 111195;
+    const lat = point[1] + x / length * offset;
+    const lon = point[0] - y / length * offset / Math.max(.05, Math.cos(radians(point[1])));
+    return [((lon + 540) % 360) - 180, lat];
+  }).filter(point => Math.abs(point[1]) < 90);
+}
+
 async function compare(destination) {
   get('preview').hidden = true;
   const start = await locate();
-  if (Date.now() - lastRouteRequest < 1000) throw new Error('Wait a moment before requesting another route.');
-  lastRouteRequest = Date.now();
-  const result = await json('https://routing.openstreetmap.de/routed-car/route/v1/driving/' +
-    start.join(',') + ';' + destination.point.join(',') + '?alternatives=3&overview=full&geometries=geojson');
-  routes = (result.routes || []).filter(route => route.geometry.coordinates.length > 1)
-    .map(route => Object.assign(route, {score: curvature(route.geometry.coordinates, route.distance)}))
-    .sort((a,b) => b.score - a.score || a.duration - b.duration);
-  if (!routes.length) throw new Error('No driving route was found.');
+  const initial = await requestRoutes([start, destination.point], 3);
+  if (!initial.length) throw new Error('No driving route was found.');
+  const baseline = initial[0];
+  const candidates = [];
+  const threshold = Math.max(120, baseline.distance / 65);
+  function add(route) {
+    const points = route.geometry.coordinates;
+    const samples = sampleRoute(points, 64);
+    if (candidates.every(candidate => isDistinct(samples, candidate.samples, threshold))) {
+      candidates.push(Object.assign(route, {samples, score: curvature(points, route.distance)}));
+    }
+  }
+  initial.forEach(add);
+  for (const waypoint of detourPoints(baseline)) {
+    if (candidates.length >= desiredRouteCount) break;
+    get('status').textContent = 'Checking nearby roads for distinct alternatives…';
+    try {
+      const nearby = await requestRoutes([start, waypoint, destination.point], false);
+      nearby.filter(route => route.duration <= baseline.duration * 1.85).forEach(add);
+    } catch (error) {
+      if (error.name === 'AbortError' || error instanceof TypeError) break;
+    }
+  }
+  routes = candidates.sort((a,b) => b.score - a.score || a.duration - b.duration);
   destinationName = destination.name;
   tripStart = start;
   tripEnd = destination.point;
   get('route').replaceChildren(...routes.map((_, i) => new Option(i ? 'Alternative ' + i : 'Curviest available', i)));
-  get('status').textContent = routes.length > 1 ? 'Ranked ' + routes.length + ' routes by turning per kilometer.' : 'Only one driving route was available.';
+  const alternatives = routes.length - 1;
+  get('status').textContent = alternatives >= 3 ? 'Found three or more alternatives.' :
+    'Found ' + alternatives + (alternatives === 1 ? ' distinct alternative' : ' distinct alternatives') + ' out of three sought.';
   showRoute();
 }
 
