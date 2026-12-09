@@ -41,8 +41,8 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <label for="destination">Destination</label>
 <input id="destination" placeholder="Address, place, or latitude, longitude" required autocomplete="off">
 <label for="fuel-interval">Fuel stop interval (miles) <small>(optional)</small></label>
-<input id="fuel-interval" type="number" inputmode="decimal" min="1" step="any" placeholder="50" aria-describedby="fuel-help">
-<small id="fuel-help">Marks places to look for fuel along the route.</small>
+<input id="fuel-interval" type="number" inputmode="decimal" min="30" max="100" step="1" placeholder="50" aria-describedby="fuel-help">
+<small id="fuel-help">Enter 30–100 miles between fuel markers.</small>
 <button id="find">Find routes</button>
 <small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS.</small>
 <div id="matches" hidden><label for="choice">Choose a destination</label><select id="choice"></select><button type="button" id="compare">Compare driving routes</button></div>
@@ -203,7 +203,7 @@ function planFuelStops(route, interval) {
 function showFuelPlan(route) {
   const field = get('fuel-interval');
   const interval = field.valueAsNumber;
-  const enabled = field.validity.valid && interval >= 1;
+  const enabled = field.validity.valid && interval >= 30 && interval <= 100;
   get('fuel-plan').hidden = !enabled;
   if (!enabled) return [];
   const stops = planFuelStops(route, interval);
