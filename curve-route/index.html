@@ -42,8 +42,8 @@ canvas{width:100%;height:clamp(230px,42vw,420px);background-color:#111315;backgr
 <label for="destination">Destination</label>
 <input id="destination" placeholder="Address, place, or latitude, longitude" required autocomplete="off">
 <label for="fuel-interval">Fuel stop interval (miles) <small>(optional)</small></label>
-<input id="fuel-interval" type="number" inputmode="decimal" min="30" max="100" step="1" placeholder="50" aria-describedby="fuel-help">
-<small id="fuel-help">Enter 30–100 miles between planned gas station stops.</small>
+<input id="fuel-interval" type="number" inputmode="decimal" min="0" max="100" step="1" value="0" placeholder="0" aria-describedby="fuel-help">
+<small id="fuel-help">0 = no fuel stops. Enter 30–100 miles to plan gas station stops.</small>
 <button id="find">Find routes</button>
 <small>Place searches go to Photon. Routing sends your selected start and destination coordinates to FOSSGIS. Fuel searches send route coordinates to OpenStreetMap's Overpass service.</small>
 <div id="matches" hidden><label for="choice">Choose a destination</label><select id="choice"></select><button type="button" id="compare">Compare driving routes</button></div>
@@ -397,11 +397,11 @@ async function showFuelPlan(route) {
   get('fuel-retry').hidden = true;
   displayedFuel = [];
   if (!enabled) {
-    if (field.value !== '' || field.validity.badInput) {
+    if (field.validity.badInput || (field.value !== '' && interval !== 0)) {
       get('fuel-plan').hidden = false;
       get('maps').hidden = true;
       get('maps-legs').replaceChildren();
-      get('fuel-summary').textContent = 'Enter a fuel interval of 30–100 miles or clear the field.';
+      get('fuel-summary').textContent = 'Enter 0 for no fuel stops, or a fuel interval of 30–100 miles.';
       get('maps-note').textContent = 'Navigation links are paused until the fuel interval is valid.';
       draw(route.geometry.coordinates,[]);
       return;
@@ -423,9 +423,9 @@ async function showFuelPlan(route) {
   } catch(error) {
     if (!isCurrent()) return;
     get('fuel-summary').textContent = error.name==='AbortError'?'Fuel search timed out.':error.message;
-    get('fuel-warning').textContent = 'No fuel locations have been assumed. Retry or clear the fuel interval to navigate without a fuel plan.';
+    get('fuel-warning').textContent = 'No fuel locations have been assumed. Retry or set the fuel interval to 0 to navigate without a fuel plan.';
     get('fuel-retry').hidden = false;
-    get('maps-note').textContent = 'Navigation links are paused until fuel lookup succeeds or the fuel interval is cleared.';
+    get('maps-note').textContent = 'Navigation links are paused until fuel lookup succeeds or the fuel interval is set to 0.';
   } finally { clearTimeout(timeout); }
 }
 
@@ -553,6 +553,13 @@ async function compare(destination) {
 get('search').addEventListener('submit', event => {
   event.preventDefault();
   if (get('find').disabled) return;
+  const fuelField = get('fuel-interval');
+  const fuelValue = fuelField.valueAsNumber;
+  if (fuelField.validity.badInput || (fuelField.value !== '' && (!fuelField.validity.valid || (fuelValue !== 0 && fuelValue < 30)))) {
+    get('status').textContent = 'Enter 0 for no fuel stops, or a fuel interval of 30–100 miles.';
+    fuelField.focus();
+    return;
+  }
   const name = get('destination').value.trim();
   if (!name) return;
   get('matches').hidden = get('preview').hidden = true;
